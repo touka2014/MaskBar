@@ -1,0 +1,144 @@
+name: Release
+
+on:
+  push:
+    tags: ['v[0-9]*']
+  # Manual runs are always rehearsals, including runs targeting a tag.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  policy:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Check source, tag, main ancestry and bilingual notes
+        run: |
+          set -euo pipefail
+          python3 -B scripts/privacy.py audit
+          python3 -B scripts/release.py validate
+
+  checks:
+    needs: policy
+    uses: ./.github/workflows/ci.yml
+
+  build:
+    needs: checks
+    runs-on: macos-15
+    timeout-minutes: 30
+    outputs:
+      artifact: ${{ steps.store.outputs.artifact-id }}
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+      MASKBAR_ARCH: universal
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build only the audited snapshot and verify on Apple silicon
+        shell: zsh -f -e -u -o pipefail {0}
+        run: |
+          unset CODESIGN_IDENTITY
+          [[ "$(uname -m)" == arm64 ]]
+          python3 -B scripts/privacy.py export "$RUNNER_TEMP/source"
+          cd "$RUNNER_TEMP/source"
+          zsh scripts/build-app.sh "$RUNNER_TEMP/release"
+          zsh scripts/check-publication.sh --verify-only "$RUNNER_TEMP/release"
+      - id: store
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: universal-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/release/MaskBar-macOS-universal.zip
+            ${{ runner.temp }}/release/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 14
+
+  intel:
+    needs: build
+    runs-on: macos-15-intel
+    timeout-minutes: 12
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+      MASKBAR_ARCH: universal
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact }}
+          digest-mismatch: error
+          merge-multiple: true
+          path: ${{ runner.temp }}/candidate
+      - name: Check the same archive on Intel
+        shell: zsh -f -e -u -o pipefail {0}
+        run: |
+          [[ "$(uname -m)" == x86_64 ]]
+          zsh scripts/check-publication.sh --archive-only "$RUNNER_TEMP/candidate"
+
+  attest:
+    needs: [build, intel]
+    if: github.event_name == 'push' && github.repository == 'touka2014/MaskBar' && github.ref_type == 'tag' && github.ref_protected
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact }}
+          digest-mismatch: error
+          merge-multiple: true
+          path: candidate
+      - name: Require both files and an exact checksum
+        shell: bash
+        working-directory: candidate
+        run: |
+          set -euo pipefail
+          test -s MaskBar-macOS-universal.zip
+          sha256sum MaskBar-macOS-universal.zip | cmp - SHA256SUMS.txt
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          create-storage-record: false
+          subject-path: |
+            candidate/MaskBar-macOS-universal.zip
+            candidate/SHA256SUMS.txt
+
+  draft:
+    needs: [build, attest]
+    if: github.event_name == 'push' && github.repository == 'touka2014/MaskBar' && github.ref_type == 'tag' && github.ref_protected
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: release
+    permissions:
+      contents: write
+      attestations: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact }}
+          digest-mismatch: error
+          merge-multiple: true
+          path: ${{ runner.temp }}/candidate
+      - name: Verify provenance and stage a draft without replacing assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B scripts/release.py draft "$RUNNER_TEMP/candidate"

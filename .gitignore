@@ -1,0 +1,31 @@
+.build/
+dist/
+.DS_Store
+
+# Local Xcode workspace state
+**/xcuserdata/
+*.xcuserstate
+
+# Generated smoke-check images (can be regenerated from source)
+/overlay-preview.png
+/background-comparison.png
+
+# Local environment configuration
+.env
+.env.*
+!.env.example
+
+# Local credentials and maintenance material
+*.p12
+*.p8
+*.pem
+*.key
+*.provisionprofile
+*.mobileprovision
+*.keychain-db
+*.dSYM/
+__pycache__/
+/docs/ICON.md
+/docs/LOCALIZATION.md
+/HANDOFF.md
+/AGENTS.md

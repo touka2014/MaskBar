@@ -1,0 +1,66 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: checks-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' && github.workflow == 'CI' }}
+
+jobs:
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+    defaults:
+      run:
+        shell: zsh -f -e -u -o pipefail {0}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Audit source and run release policy tests
+        run: |
+          python3 -B scripts/privacy.py audit
+          python3 -B scripts/check-release.py
+      - name: Check selected toolchain and Swift concurrency
+        run: |
+          xcodebuild -version
+          swift --version
+          swift build --build-system native -Xswiftc -strict-concurrency=complete -Xswiftc -warnings-as-errors
+      - name: Swift tests, overlay and four languages
+        run: zsh scripts/test.sh
+      - name: Test privacy, install rollback and concurrent publication
+        run: |
+          python3 -B scripts/check-privacy.py
+          zsh scripts/check-publication.sh
+      - name: Verify the default host build
+        run: |
+          unset CODESIGN_IDENTITY MASKBAR_ARCH
+          zsh scripts/build-app.sh "$RUNNER_TEMP/native"
+          zsh scripts/check-publication.sh --verify-only "$RUNNER_TEMP/native"
+
+  model:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify the complete Z3 model in isolation
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/proof"
+          py="$RUNNER_TEMP/proof/bin/python3"
+          "$py" -I -m pip install --only-binary=:all: --no-deps --require-hashes -r scripts/proof-requirements.txt
+          "$py" -IB scripts/prove.py
